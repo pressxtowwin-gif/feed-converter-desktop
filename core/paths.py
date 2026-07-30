@@ -26,7 +26,19 @@ def get_app_root() -> Path:
     В собранном приложении PyInstaller это папка рядом с исполняемым файлом.
     """
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
+        executable = Path(sys.executable).resolve()
+        if sys.platform == "darwin":
+            # A windowed PyInstaller executable lives in
+            # ``Application.app/Contents/MacOS``.  Runtime data must not be
+            # written into the bundle: doing so makes replacing the app lose
+            # the workspace and prevents use from read-only locations.
+            app_bundle = next(
+                (parent for parent in executable.parents if parent.suffix == ".app"),
+                None,
+            )
+            if app_bundle is not None:
+                return app_bundle.parent
+        return executable.parent
     return Path(__file__).resolve().parents[1]
 
 
