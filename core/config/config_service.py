@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from .schema import (
@@ -144,7 +145,13 @@ def write_project_config(project_dir: str | Path, settings: dict[str, Any]) -> N
     project_dir.mkdir(parents=True, exist_ok=True)
     normalized = normalize_project_config(settings, project_code=project_dir.name)
     path = settings_path(project_dir)
-    path.write_text(json.dumps(normalized, ensure_ascii=False, indent=4), encoding="utf-8")
+    with NamedTemporaryFile(dir=project_dir, delete=False) as handle:
+        temp = Path(handle.name)
+    try:
+        temp.write_text(json.dumps(normalized, ensure_ascii=False, indent=4), encoding="utf-8")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def ensure_project_config(project_dir: str | Path) -> dict[str, Any]:

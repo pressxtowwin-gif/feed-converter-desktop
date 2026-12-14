@@ -14,9 +14,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .project_fields import COLUMNS, controlled_values, excel_filename, validate_fields
 from .backup import backup_excel
 from .downloader import download_url_to_file, is_url
-from .excel_table import create_excel_from_feed_rows, update_excel_from_feed_rows
+from .excel_table import create_excel_from_feed_rows, patch_workbook, update_excel_from_feed_rows
 from .feed_parser import load_xml, parse_universal
 from .settings import normalize_settings, read_settings, write_settings
 from .config import config_status as get_project_config_status, CONFIG_ENGINE_VERSION
@@ -116,9 +117,17 @@ def create_project(
     projects_dir: str | Path,
     project_name: str,
     source: str,
-    excel_name: str = "lots.xlsx",
+    excel_name: str | None = None,
     project_code: str | None = None,
+    *,
+    project_fields: dict | None = None,
+    developer_name: str = "",
 ) -> dict[str, Any]:
+    fields = validate_fields({**(project_fields or {}), "project_name": project_name})
+    project_name = fields["project_name"]
+    excel_name = excel_name or excel_filename(project_name)
+    if any(c in excel_name for c in '/\\:') or not excel_name.lower().endswith(".xlsx"):
+        raise ValueError("Укажите имя файла .xlsx без пути.")
     projects_dir = Path(projects_dir)
     project_code = project_code or safe_project_code(project_name)
     project_dir = projects_dir / project_code
@@ -126,44 +135,53 @@ def create_project(
     if project_dir.exists():
         raise FileExistsError(f"Проект уже существует: {project_dir}")
 
-    ensure_project_dirs(project_dir)
+    project_dir.mkdir(parents=True)
+    try:
+        ensure_project_dirs(project_dir)
 
-    # Источник может быть ссылкой или локальным XML.
-    xml_path = project_dir / "xml" / "current.xml"
-    if is_url(source):
-        downloaded_bytes = download_url_to_file(source, xml_path)
-        feed_url = source
-    else:
-        src_path = Path(source).expanduser()
-        if not src_path.is_absolute():
-            src_path = Path.cwd() / src_path
-        if not src_path.exists():
-            raise FileNotFoundError(f"XML-файл не найден: {src_path}")
-        shutil.copy2(src_path, xml_path)
-        downloaded_bytes = xml_path.stat().st_size
-        feed_url = ""
+        # Источник может быть ссылкой или локальным XML.
+        xml_path = project_dir / "xml" / "current.xml"
+        if is_url(source):
+            downloaded_bytes = download_url_to_file(source, xml_path)
+            feed_url = source
+        else:
+            src_path = Path(source).expanduser()
+            if not src_path.is_absolute():
+                src_path = Path.cwd() / src_path
+            if not src_path.exists():
+                raise FileNotFoundError(f"XML-файл не найден: {src_path}")
+            shutil.copy2(src_path, xml_path)
+            downloaded_bytes = xml_path.stat().st_size
+            feed_url = ""
 
-    xml_bytes = load_xml(str(xml_path))
-    rows, columns, feed_format = parse_universal(xml_bytes)
+        xml_bytes = load_xml(str(xml_path))
+        rows, columns, feed_format = parse_universal(xml_bytes)
 
-    excel_path = project_dir / "tables" / excel_name
-    create_excel_from_feed_rows(rows, columns, excel_path)
+        excel_path = project_dir / "tables" / excel_name
+        if not rows:
+            raise ValueError("XML не содержит квартир.")
+        create_excel_from_feed_rows(rows, columns, excel_path, settings=fields)
 
-    settings = {
-        "project_name": project_name,
-        "project_code": project_code,
-        "feed_type": "auto",
-        "feed_format_last_detected": feed_format,
-        "feed_url": feed_url,
-        "feed_history": [],
-        "main_excel": excel_name,
-        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "last_update": "",
-        "enabled": True,
-    }
-    # v0.9.0: write_settings автоматически добавляет недостающие поля
-    # Configuration Engine: update_fields, safety, reminders и версию схемы.
-    write_settings(project_dir, settings)
+        settings = {
+            **fields,
+            "project_code": project_code,
+            "feed_type": "auto",
+            "feed_format_last_detected": feed_format,
+            "feed_url": feed_url,
+            "feed_history": [],
+            "main_excel": excel_name,
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "last_update": "",
+            "enabled": True,
+        }
+        if developer_name.strip():
+            settings["developer_name"] = developer_name.strip()
+        # v0.9.0: write_settings автоматически добавляет недостающие поля
+        # Configuration Engine: update_fields, safety, reminders и версию схемы.
+        write_settings(project_dir, settings)
+    except Exception:
+        shutil.rmtree(project_dir)
+        raise
     integrity_status = ensure_project_structure(project_dir)
 
     # v0.8.0: создаем фундамент Data Engine. Историю пока не записываем.
@@ -202,6 +220,24 @@ def create_project(
         "rows": len(rows),
         "data_engine": data_engine_status,
     }
+
+
+def save_project_fields(project_dir: Path, changes: dict) -> None:
+    settings = read_settings(project_dir)
+    settings.update(validate_fields({**settings, **changes}))
+    path = project_dir / "tables" / settings["main_excel"]
+    backup = backup_excel(project_dir, path)
+    patch_workbook(path, path, COLUMNS, fields=controlled_values(settings))
+    try:
+        write_settings(project_dir, settings)
+    except Exception:
+        shutil.copy2(backup, path)
+        raise
+    write_log(
+        _root_from_projects_dir(project_dir.parent), level="INFO",
+        action="project_settings", message="Настройки проекта сохранены",
+        project_code=project_dir.name, project_dir=project_dir, data={"backup": str(backup)},
+    )
 
 
 def set_feed_url(projects_dir: str | Path, project_code: str, new_url: str) -> dict[str, Any]:
@@ -271,6 +307,10 @@ def update_project(projects_dir: str | Path, project_code: str, *, download: boo
     ensure_project_structure(project_dir)
     settings = normalize_settings(read_settings(project_dir))
 
+    try:
+        validate_fields(settings)
+    except ValueError as exc:
+        raise ValueError(f"Откройте «Настройки проекта». {exc}") from exc
     if download and settings.get("feed_url"):
         download_info = download_feed(projects_dir, project_code)
         xml_source = download_info["xml_path"]
@@ -355,6 +395,7 @@ def update_project(projects_dir: str | Path, project_code: str, *, download: boo
         columns,
         excel_path,
         excel_path,
+        settings=settings,
         previous_feed_rows=_previous_feed_rows(project_dir),
     )
 

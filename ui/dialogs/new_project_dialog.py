@@ -9,6 +9,7 @@ from typing import Any
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QDialog,
+    QScrollArea,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -20,11 +21,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .project_settings import ProjectFields
 from core.downloader import download_url_to_file
 from core.feed_parser import load_xml, parse_universal
 from core.paths import CACHE_DIR, PROJECTS_DIR, ensure_workspace
 from core.project_service import create_project, safe_project_code
-from core.settings import read_settings, write_settings
 
 
 @dataclass(frozen=True)
@@ -44,13 +45,21 @@ class NewProjectDialog(QDialog):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Новый ЖК")
-        self.setMinimumSize(720, 620)
+        self.setMinimumSize(620, 420)
+        self.resize(760, 740)
         self.created_project: dict[str, Any] | None = None
         self._feed_check: FeedCheckResult | None = None
         self._is_busy = False
         self._last_feed_url_text = ""
 
-        layout = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
+        layout = QVBoxLayout(content)
+        layout.setSizeConstraint(QVBoxLayout.SetMinimumSize)
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(16)
 
@@ -79,6 +88,8 @@ class NewProjectDialog(QDialog):
         self.feed_url_input.setAlignment(Qt.AlignLeft)
         self.feed_url_input.textChanged.connect(self._keep_feed_url_start_visible)
         form.addWidget(self._build_field("XML-фид *", self.feed_url_input))
+        self.fields = ProjectFields()
+        form.addWidget(self.fields)
         layout.addLayout(form)
 
         self.status_area = QTextEdit()
@@ -107,9 +118,10 @@ class NewProjectDialog(QDialog):
         buttons.addStretch()
         buttons.addWidget(self.create_project_btn)
         buttons.addWidget(self.cancel_btn)
-        layout.addLayout(buttons)
+        outer.addLayout(buttons)
 
-        self.project_name_input.textChanged.connect(self.invalidate_check)
+        self.project_name_input.textChanged.connect(self.refresh_validity)
+        self.fields.changed.connect(self.refresh_validity)
         self.feed_url_input.textChanged.connect(self.invalidate_check)
 
     def _build_text_input(self, placeholder: str) -> QLineEdit:
@@ -143,16 +155,29 @@ class NewProjectDialog(QDialog):
         if self._feed_check is not None:
             self._feed_check = None
             self.create_project_btn.setEnabled(False)
-            self._set_status("Проверка XML сброшена: изменились название проекта или XML-ссылка.")
+            self._set_status("Проверка XML сброшена: изменилась XML-ссылка.")
 
-    def _set_busy(self, busy: bool, *, allow_create: bool = False) -> None:
+    def _set_busy(self, busy: bool) -> None:
         self._is_busy = busy
         self.project_name_input.setEnabled(not busy)
         self.developer_name_input.setEnabled(not busy)
         self.feed_url_input.setEnabled(not busy)
         self.check_xml_btn.setEnabled(not busy)
         self.cancel_btn.setEnabled(not busy)
-        self.create_project_btn.setEnabled((not busy) and allow_create)
+        self.fields.setEnabled(not busy)
+        self.refresh_validity()
+
+    def refresh_validity(self):
+        try:
+            self.fields.values(self.project_name_input.text())
+        except ValueError as exc:
+            self.fields.error.setText(str(exc))
+            self.create_project_btn.setEnabled(False)
+            return
+        self.fields.error.clear()
+        self.create_project_btn.setEnabled(bool(
+            not self._is_busy and self._feed_check and self._feed_check.url == self._current_url()
+        ))
 
     def _set_status(self, text: str) -> None:
         self.status_area.setPlainText(text)
@@ -183,6 +208,8 @@ class NewProjectDialog(QDialog):
             xml_size = download_url_to_file(url, cache_path)
             xml_bytes = load_xml(str(cache_path))
             rows, _columns, feed_format = parse_universal(xml_bytes)
+            if not rows:
+                raise ValueError("XML не содержит квартир.")
             self._feed_check = FeedCheckResult(
                 url=url,
                 feed_format=feed_format,
@@ -197,10 +224,10 @@ class NewProjectDialog(QDialog):
                 f"Размер XML: {xml_size} байт\n"
                 f"Файл проверки: {cache_path}"
             )
-            self._set_busy(False, allow_create=True)
+            self._set_busy(False)
         except Exception as exc:
             self._set_status(f"Ошибка проверки XML: {exc}")
-            self._set_busy(False, allow_create=False)
+            self._set_busy(False)
 
     def _generate_unique_project_code(self, project_name: str) -> str:
         base_code = safe_project_code(project_name)
@@ -232,15 +259,10 @@ class NewProjectDialog(QDialog):
                 PROJECTS_DIR,
                 project_name,
                 source=current_url,
-                excel_name="lots.xlsx",
+                project_fields=self.fields.values(project_name),
+                developer_name=self.developer_name_input.text(),
                 project_code=project_code,
             )
-            developer_name = self.developer_name_input.text().strip()
-            if developer_name:
-                project_dir = PROJECTS_DIR / project_code
-                settings = read_settings(project_dir)
-                settings["developer_name"] = developer_name
-                write_settings(project_dir, settings)
             result["checked_feed_format"] = self._feed_check.feed_format
             result["checked_apartment_count"] = self._feed_check.apartment_count
             self.created_project = result
@@ -248,4 +270,4 @@ class NewProjectDialog(QDialog):
         except Exception as exc:
             self._set_status(f"Ошибка создания проекта: {exc}")
             QMessageBox.critical(self, "Ошибка создания проекта", str(exc))
-            self._set_busy(False, allow_create=True)
+            self._set_busy(False)

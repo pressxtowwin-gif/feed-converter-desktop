@@ -92,7 +92,7 @@ def test_update_counts_restored_feed_controlled_cells(tmp_path: Path) -> None:
     assert result["excel_rows_after"] == 2
 
     updated = load_workbook(output_path).active
-    assert updated["C2"].value == "1000"
+    assert updated["C2"].value == 1000
     assert updated["D2"].value == "old description"
     assert updated["B3"].value == "102"
     assert updated["F3"].value == "edited manual note"

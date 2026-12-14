@@ -7,7 +7,7 @@ core.excel_table
 Главный принцип обновления:
 - XML — источник истины для динамических полей;
 - ручные поля сохраняются строго по ID квартиры, а не по номеру строки;
-- итоговая таблица пересобирается заново с первой строки, поэтому пустые строки и сдвиги не сохраняются.
+- существующие листы и оформление сохраняются при обновлении строк по ID.
 """
 
 from __future__ import annotations
@@ -24,12 +24,15 @@ except ImportError as exc:
         "Не установлен openpyxl. Установите зависимость командой: python3 -m pip install openpyxl"
     ) from exc
 
-from .feed_parser import COLUMNS_BASE, build_columns, normalize_cell_value
+from tempfile import NamedTemporaryFile
+from .feed_parser import normalize_cell_value
+from .project_fields import COLUMNS, DEAL, controlled_values
 
-EXCEL_ENGINE_VERSION = "0.5-modular-rebuild-by-id"
+EXCEL_ENGINE_VERSION = "0.6-project-fields-by-id"
 
 # Эти поля всегда обновляются из XML для существующих строк.
 DYNAMIC_UPDATE_FIELDS = {
+    "Номер квартиры",
     "Телефон",
     "Отделка",
     "Цена",
@@ -42,7 +45,6 @@ DYNAMIC_UPDATE_FIELDS = {
 MANUAL_OR_STATIC_FIELDS = {
     "Название ЖК",
     "Корпус",
-    "Номер квартиры",
     "Наименование застройщика",
     "Адрес",
     "Количество комнат",
@@ -67,45 +69,81 @@ def is_blank(value: Any) -> bool:
     return value is None or str(value).strip() == ""
 
 
-def image_columns(columns: list[str]) -> list[str]:
-    def image_num(name: str) -> int:
-        try:
-            return int(name.replace("Изображение", "").strip())
-        except Exception:
-            return 10**9
+def cell_value(column, value):
+    if value is None:
+        return ""
+    if column in ("ID квартиры", "Номер квартиры"):
+        return "" if is_blank(value) else str(value)
+    if column in ("Количество комнат", "Цена", "Цена со скидкой", "Этаж", "Этажность дома", "Общая площадь"):
+        return normalize_cell_value(value)
+    return value
 
-    return sorted([c for c in columns if c.startswith("Изображение ")], key=image_num)
+
+def put_value(cell, value):
+    if value == "" and cell.value is None:
+        return
+    if cell.value == value:
+        return
+    cell.value = value
+    if isinstance(value, str):
+        cell.data_type = "s"
+        if cell.number_format == "General":
+            cell.number_format = "@"
 
 
-def build_output_columns(old_columns: list[str], feed_columns: list[str]) -> list[str]:
-    """Собирает итоговый набор колонок без дубликатов.
+def apartment_sheet(wb):
+    return wb["Квартиры"] if "Квартиры" in wb.sheetnames else wb.active
 
-    Базовые колонки всегда идут первыми. Потом — изображения в нормальном порядке.
-    Дополнительные пользовательские колонки из старой таблицы сохраняются между базой и изображениями.
-    """
-    result: list[str] = []
 
-    for col in COLUMNS_BASE:
-        if col not in result:
-            result.append(col)
-
-    old_image_cols = set(image_columns(old_columns))
-    feed_image_cols = set(image_columns(feed_columns))
-    all_image_cols = sorted(old_image_cols | feed_image_cols, key=lambda c: int(c.replace("Изображение", "").strip()))
-
-    for col in old_columns:
-        if col not in result and not col.startswith("Изображение "):
-            result.append(col)
-
-    for col in feed_columns:
-        if col not in result and not col.startswith("Изображение "):
-            result.append(col)
-
-    for col in all_image_cols:
-        if col not in result:
-            result.append(col)
-
-    return result
+def patch_workbook(source, output, columns, *, rows=None, fields=None):
+    """Update by ID without recreating worksheets. Settings-only saves never remove rows."""
+    wb = load_workbook(source)
+    ws = apartment_sheet(wb)
+    headers = header_map(ws)
+    if "ID квартиры" not in headers:
+        raise ValueError("Не найден столбец ID квартиры.")
+    for name in columns:
+        if name not in headers:
+            index = ws.max_column + 1
+            headers[name] = index
+            style_header_cell(ws.cell(1, index, name))
+            set_column_width(ws, index, name)
+    desired = {normalize_id(r["ID квартиры"]): r for r in rows or []}
+    seen = set()
+    for i in range(ws.max_row, 1, -1):
+        key = normalize_id(ws.cell(i, headers["ID квартиры"]).value)
+        if not key:
+            continue
+        if key in seen:
+            raise ValueError(f"Повтор ID квартиры: {key}")
+        seen.add(key)
+        if rows is not None and key not in desired:
+            ws.delete_rows(i)
+            continue
+        values = fields if rows is None else desired[key]
+        for name, value in values.items():
+            cell = ws.cell(i, headers[name])
+            if not cell.has_style:
+                style_body_cell(cell)
+            put_value(cell, value)
+    for key, row in desired.items():
+        if key in seen:
+            continue
+        i = ws.max_row + 1
+        for name, value in row.items():
+            cell = ws.cell(i, headers[name])
+            style_body_cell(cell)
+            put_value(cell, value)
+    if rows is not None and ws.auto_filter.ref:
+        ws.auto_filter.ref = ws.dimensions
+    output = Path(output)
+    with NamedTemporaryFile(dir=output.parent, suffix=".xlsx", delete=False) as handle:
+        temp = Path(handle.name)
+    try:
+        wb.save(temp)
+        temp.replace(output)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def style_header_cell(cell) -> None:
@@ -170,16 +208,20 @@ def write_rows_to_xlsx(rows: list[dict[str, Any]], columns: list[str], output: s
 
     for row_idx, row_data in enumerate(rows, start=2):
         for col_idx, col_name in enumerate(columns, start=1):
-            ws.cell(row=row_idx, column=col_idx, value=normalize_cell_value(row_data.get(col_name, "")))
+            put_value(ws.cell(row_idx, col_idx), cell_value(col_name, row_data.get(col_name)))
 
     apply_formatting(ws, columns)
     wb.save(output)
 
 
-def create_excel_from_feed_rows(rows: list[dict[str, Any]], feed_columns: list[str], output: str | Path) -> dict[str, Any]:
+def create_excel_from_feed_rows(rows: list[dict[str, Any]], feed_columns: list[str], output: str | Path, *, settings=None) -> dict[str, Any]:
     # Важно: parse_universal() уже вызвал build_columns() и разложил изображения по колонкам.
     # Повторно вызывать build_columns() нельзя, иначе изображения пропадут.
     columns = list(feed_columns)
+    if settings is not None:
+        fields = controlled_values(settings)
+        columns = list(COLUMNS)
+        rows = [dict(row, **fields) for row in rows]
     write_rows_to_xlsx(rows, columns, output)
     return {"rows": len(rows), "columns": len(columns), "output": str(output)}
 
@@ -188,7 +230,12 @@ def header_map(ws) -> dict[str, int]:
     headers: dict[str, int] = {}
     for cell in ws[1]:
         if cell.value is not None and str(cell.value).strip():
-            headers[str(cell.value).strip()] = cell.column
+            name = str(cell.value).strip()
+            if name == DEAL.strip():
+                name = DEAL
+            if name in headers:
+                raise ValueError(f"Повтор столбца: {name}")
+            headers[name] = cell.column
     return headers
 
 
@@ -198,7 +245,7 @@ def row_values_by_header(ws, headers: dict[str, int], row_num: int) -> dict[str,
 
 def read_existing_rows_by_id(excel_path: str | Path) -> tuple[dict[str, dict[str, Any]], list[str], int]:
     wb = load_workbook(excel_path)
-    ws = wb.active
+    ws = apartment_sheet(wb)
     headers = header_map(ws)
 
     if "ID квартиры" not in headers:
@@ -219,7 +266,7 @@ def read_existing_rows_by_id(excel_path: str | Path) -> tuple[dict[str, dict[str
     return existing, old_columns, filled_rows
 
 
-def make_updated_row(feed_row: dict[str, Any], old_row: dict[str, Any] | None, output_columns: list[str]) -> tuple[dict[str, Any], int]:
+def make_updated_row(feed_row: dict[str, Any], old_row: dict[str, Any] | None, output_columns: list[str], *, fields=None, profile=None) -> tuple[dict[str, Any], int]:
     """Создает строку для новой таблицы и возвращает количество измененных ячеек.
 
     Счетчик изменений отражает только реальные перезаписи существующей строки
@@ -234,9 +281,15 @@ def make_updated_row(feed_row: dict[str, Any], old_row: dict[str, Any] | None, o
         old_value = old_row.get(col, "") if old_row else ""
         value_from_feed = False
 
+        if fields and col in fields:
+            result[col] = fields[col]
+            continue
+        profile_key = "Изображения" if col.startswith("Изображение ") else col
         if col == "ID квартиры":
             value = feed_row.get(col, old_value)
             value_from_feed = old_row is None
+        elif old_row and (profile or {}).get(profile_key) is False:
+            value = old_value
         elif col.startswith("Изображение "):
             value = feed_value
             value_from_feed = True
@@ -254,11 +307,11 @@ def make_updated_row(feed_row: dict[str, Any], old_row: dict[str, Any] | None, o
             value = old_value if old_row else feed_value
             value_from_feed = old_row is None
 
-        normalized_value = normalize_cell_value(value)
+        normalized_value = cell_value(col, value)
         result[col] = normalized_value
 
         if old_row is not None and value_from_feed:
-            old_norm = normalize_cell_value(old_value)
+            old_norm = cell_value(col, old_value)
             if old_norm != normalized_value:
                 changed_cells += 1
 
@@ -271,6 +324,7 @@ def update_excel_from_feed_rows(
     excel_path: str | Path,
     output_path: str | Path,
     *,
+    settings=None,
     previous_feed_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     existing_by_id, old_columns, excel_rows_before = read_existing_rows_by_id(excel_path)
@@ -285,7 +339,8 @@ def update_excel_from_feed_rows(
             feed_order.append(apt_id)
         feed_by_id[apt_id] = row
 
-    output_columns = build_output_columns(old_columns, feed_columns)
+    fields = controlled_values(settings) if settings is not None else {}
+    output_columns = list(dict.fromkeys([*old_columns, *(COLUMNS if settings is not None else feed_columns)]))
 
     previous_feed_by_id: dict[str, dict[str, Any]] = {}
     for row in (previous_feed_rows if previous_feed_rows is not None else rows):
@@ -318,14 +373,19 @@ def update_excel_from_feed_rows(
         if old_row is None and apt_id in previous_feed_by_id:
             restored_excel_rows += 1
             restored_excel_ids.append(apt_id)
-        new_row, changed_cells = make_updated_row(feed_row, old_row, output_columns)
-        # Updated-apartment semantics are intentionally narrower than processed rows:
-        # count only existing apartment IDs where at least one feed-controlled cell
-        # was actually changed/restored from XML. Newly inserted rows are reported
-        # via ``added`` instead.
+        new_row, changed_cells = make_updated_row(
+            feed_row, old_row, output_columns, fields=fields, profile=(settings or {}).get("update_fields")
+        )
         if old_row is not None and changed_cells > 0:
             updated_apartments += 1
             updated_cells += changed_cells
+        # A price that was correct at the previous snapshot is a feed change, not damage.
+        if old_row and apt_id in previous_feed_by_id:
+            previous_price = normalize_cell_value(previous_feed_by_id[apt_id].get("Цена"))
+            if (previous_price == normalize_cell_value(old_row.get("Цена"))
+                    and previous_price != normalize_cell_value(new_row.get("Цена"))):
+                changed_cells -= 1
+        if old_row is not None and changed_cells > 0:
             repaired_excel_apartments += 1
             repaired_excel_cells += changed_cells
             repaired_excel_apartment_ids.append(apt_id)
@@ -345,7 +405,7 @@ def update_excel_from_feed_rows(
     deleted_ids = sorted(set(previous_feed_by_id) - set(feed_by_id))
     deleted = len(deleted_ids)
 
-    write_rows_to_xlsx(output_rows, output_columns, output_path)
+    patch_workbook(excel_path, output_path, output_columns, rows=output_rows)
 
     return {
         "engine_version": EXCEL_ENGINE_VERSION,

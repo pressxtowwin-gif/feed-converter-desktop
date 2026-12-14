@@ -213,8 +213,9 @@ class ProjectDashboard(QFrame):
         self.open_excel_btn = self._action_button("Открыть Excel", self.open_excel)
         self.open_folder_btn = self._action_button("Открыть папку", self.open_project_folder)
         self.open_xml_btn = self._action_button("Открыть XML", self.open_xml)
+        self.settings_btn = self._action_button("Настройки проекта", self.edit_settings)
         self.refresh_hint_btn = self._action_button("Обновить список", None)
-        for button in (self.update_project_btn, self.open_excel_btn, self.open_folder_btn, self.open_xml_btn, self.refresh_hint_btn):
+        for button in (self.update_project_btn, self.settings_btn, self.open_excel_btn, self.open_folder_btn, self.open_xml_btn, self.refresh_hint_btn):
             action_layout.addWidget(button)
         content_layout.addWidget(actions)
 
@@ -341,8 +342,17 @@ class ProjectDashboard(QFrame):
         self.feed_url_value.setPlainText(_safe(config.get("feed_url") or project.get("feed_url")))
 
     def _set_update_buttons_enabled(self, enabled: bool) -> None:
-        for button in (self.update_project_btn, self.open_excel_btn, self.open_xml_btn, self.open_folder_btn):
+        for button in (self.update_project_btn, self.settings_btn, self.open_excel_btn, self.open_xml_btn, self.open_folder_btn):
             button.setEnabled(enabled)
+
+    def edit_settings(self):
+        from ui.dialogs.project_settings import ProjectSettingsDialog
+        if self.project_dir:
+            try:
+                if ProjectSettingsDialog(self.project_dir, self).exec():
+                    self.project_updated.emit(self.project_dir.name)
+            except Exception as exc:
+                QMessageBox.warning(self, "Настройки проекта", str(exc))
 
     def start_update(self) -> None:
         if not self.project:
@@ -351,6 +361,13 @@ class ProjectDashboard(QFrame):
         if not code:
             return
 
+        from core.settings import read_settings
+        from core.project_fields import validate_fields
+        try:
+            validate_fields(read_settings(self.project_dir))
+        except ValueError:
+            self.edit_settings()
+            return
         current_feed = self.feed_url_value.toPlainText().strip() or _safe(self.current_xml_path)
         message = (
             f"Текущий проект: {self.title.text()}\n"
