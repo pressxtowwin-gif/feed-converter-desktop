@@ -12,6 +12,7 @@ import shutil
 import time
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from .project_fields import COLUMNS, controlled_values, excel_filename, validate_fields
@@ -227,12 +228,26 @@ def save_project_fields(project_dir: Path, changes: dict) -> None:
     settings.update(validate_fields({**settings, **changes}))
     path = project_dir / "tables" / settings["main_excel"]
     backup = backup_excel(project_dir, path)
-    patch_workbook(path, path, COLUMNS, fields=controlled_values(settings))
+    # Prepare the rollback before touching the live file. A disk-full error
+    # during recovery must never truncate the workbook or consume the backup.
+    with NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        rollback = Path(handle.name)
     try:
-        write_settings(project_dir, settings)
-    except Exception:
-        shutil.copy2(backup, path)
-        raise
+        shutil.copy2(backup, rollback)
+        patch_workbook(path, path, COLUMNS, fields=controlled_values(settings))
+        try:
+            write_settings(project_dir, settings)
+        except Exception as error:
+            try:
+                rollback.replace(path)
+            except OSError as restore_error:
+                raise RuntimeError(
+                    f"Ошибка сохранения настроек: {error}. Не удалось восстановить Excel: "
+                    f"{restore_error}. Резервная копия: {backup}"
+                ) from restore_error
+            raise
+    finally:
+        rollback.unlink(missing_ok=True)
     write_log(
         _root_from_projects_dir(project_dir.parent), level="INFO",
         action="project_settings", message="Настройки проекта сохранены",

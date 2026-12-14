@@ -123,6 +123,8 @@ def patch_workbook(source, output, columns, *, rows=None, fields=None):
         values = fields if rows is None else desired[key]
         for name, value in values.items():
             cell = ws.cell(i, headers[name])
+            if cell.value == value or (cell.value is None and value == ""):
+                continue
             if not cell.has_style:
                 style_body_cell(cell)
             put_value(cell, value)
@@ -266,13 +268,18 @@ def read_existing_rows_by_id(excel_path: str | Path) -> tuple[dict[str, dict[str
     return existing, old_columns, filled_rows
 
 
-def make_updated_row(feed_row: dict[str, Any], old_row: dict[str, Any] | None, output_columns: list[str], *, fields=None, profile=None) -> tuple[dict[str, Any], int]:
-    """Создает строку для новой таблицы и возвращает количество измененных ячеек.
-
-    Счетчик изменений отражает только реальные перезаписи существующей строки
-    значениями из XML. Ручные и пользовательские поля, сохраненные из старой
-    таблицы, не считаются обновленными.
-    """
+def make_updated_row(
+    feed_row: dict[str, Any],
+    old_row: dict[str, Any] | None,
+    output_columns: list[str],
+    *,
+    fields=None,
+    profile=None,
+    previous=None,
+) -> tuple[dict[str, Any], int, int]:
+    """Return the row, number of XML edits and subset repairing prior Excel damage."""
+    profile = profile or {}
+    repairs = 0
     result: dict[str, Any] = {}
     changed_cells = 0
 
@@ -284,13 +291,14 @@ def make_updated_row(feed_row: dict[str, Any], old_row: dict[str, Any] | None, o
         if fields and col in fields:
             result[col] = fields[col]
             continue
-        profile_key = "Изображения" if col.startswith("Изображение ") else col
+        image = col.startswith("Изображение ") and col.removeprefix("Изображение ").isdigit()
+        profile_key = "Изображения" if image else col
         if col == "ID квартиры":
             value = feed_row.get(col, old_value)
             value_from_feed = old_row is None
-        elif old_row and (profile or {}).get(profile_key) is False:
+        elif old_row and (profile.get(profile_key) is False or profile.get(col) is False):
             value = old_value
-        elif col.startswith("Изображение "):
+        elif image:
             value = feed_value
             value_from_feed = True
         elif col in DYNAMIC_UPDATE_FIELDS:
@@ -307,15 +315,19 @@ def make_updated_row(feed_row: dict[str, Any], old_row: dict[str, Any] | None, o
             value = old_value if old_row else feed_value
             value_from_feed = old_row is None
 
-        normalized_value = cell_value(col, value)
+        # Do not coerce protected or manually maintained text such as "007".
+        normalized_value = cell_value(col, value) if value_from_feed else value
         result[col] = normalized_value
 
         if old_row is not None and value_from_feed:
             old_norm = cell_value(col, old_value)
             if old_norm != normalized_value:
                 changed_cells += 1
+                # A cell matching the previous feed was intact before this update.
+                if previous is not None and old_norm != cell_value(col, previous.get(col)):
+                    repairs += 1
 
-    return result, changed_cells
+    return result, changed_cells, repairs
 
 
 def update_excel_from_feed_rows(
@@ -373,23 +385,18 @@ def update_excel_from_feed_rows(
         if old_row is None and apt_id in previous_feed_by_id:
             restored_excel_rows += 1
             restored_excel_ids.append(apt_id)
-        new_row, changed_cells = make_updated_row(
-            feed_row, old_row, output_columns, fields=fields, profile=(settings or {}).get("update_fields")
+        new_row, changed_cells, repairs = make_updated_row(
+            feed_row, old_row, output_columns, fields=fields,
+            profile=(settings or {}).get("update_fields"), previous=previous_feed_by_id.get(apt_id),
         )
         if old_row is not None and changed_cells > 0:
             updated_apartments += 1
             updated_cells += changed_cells
-        # A price that was correct at the previous snapshot is a feed change, not damage.
-        if old_row and apt_id in previous_feed_by_id:
-            previous_price = normalize_cell_value(previous_feed_by_id[apt_id].get("Цена"))
-            if (previous_price == normalize_cell_value(old_row.get("Цена"))
-                    and previous_price != normalize_cell_value(new_row.get("Цена"))):
-                changed_cells -= 1
-        if old_row is not None and changed_cells > 0:
+        if repairs:
             repaired_excel_apartments += 1
-            repaired_excel_cells += changed_cells
+            repaired_excel_cells += repairs
             repaired_excel_apartment_ids.append(apt_id)
-            repaired_excel_cells_by_apartment[apt_id] = changed_cells
+            repaired_excel_cells_by_apartment[apt_id] = repairs
         if apt_id in previous_feed_by_id:
             old_price = normalize_cell_value(previous_feed_by_id[apt_id].get("Цена"))
             new_price = normalize_cell_value(feed_row.get("Цена"))

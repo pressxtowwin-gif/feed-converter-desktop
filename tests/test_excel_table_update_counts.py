@@ -303,10 +303,13 @@ def test_feed_changes_and_excel_damage_are_accounted_separately(tmp_path: Path) 
     assert result["deleted_ids"] == ["4"]
     assert result["prices_changed"] == 1
     assert result["price_changes"] == [{"ID квартиры": "2", "old_price": 2000, "new_price": 2500}]
-    assert result["repaired_excel_apartments"] == 3
-    assert result["repaired_excel_cells"] == 3
-    assert result["repaired_excel_apartment_ids"] == ["1", "2", "3"]
-    assert result["repaired_excel_cells_by_apartment"] == {"1": 1, "2": 1, "3": 1}
+    # ID 3 had an intact description. Its feed edit is an update only.
+    assert result["updated_apartments"] == 3
+    assert result["updated_cells"] == 4
+    assert result["repaired_excel_apartments"] == 2
+    assert result["repaired_excel_cells"] == 2
+    assert result["repaired_excel_apartment_ids"] == ["1", "2"]
+    assert result["repaired_excel_cells_by_apartment"] == {"1": 1, "2": 1}
     assert result["restored_excel_rows"] == 0
     assert result["restored_excel_ids"] == []
 

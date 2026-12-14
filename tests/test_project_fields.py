@@ -173,3 +173,138 @@ def test_new_and_restored_rows(project):
         assert sheet[f"B{i}"].value == FIELDS["project_name"]
         assert sheet[f"AQ{i}"].value == sheet["AQ2"].value
         assert sheet[f"AR{i}"].value == FIELDS["completion_stage"]
+
+
+def test_manual_row_and_column_order(project):
+    folder, path = project
+    book = load_workbook(path)
+    sheet = book.active
+    sheet.insert_cols(2)
+    sheet["B1"] = "Личная заметка"
+    sheet["B2"] = "one"
+    sheet["B3"] = "two"
+    sheet["B3"].number_format = "0.000"
+    sheet.move_range("A2:AS2", rows=2)
+    sheet.move_range("A3:AS3", rows=-1)
+    sheet.move_range("A4:AS4", rows=-1)
+    book.create_sheet("Manual")["A1"] = "untouched"
+    book.save(path)
+    (folder / "xml/archive/current_old.xml").write_text(feed("123"), encoding="utf8")
+    (folder / "xml/current.xml").write_text(feed("15423"), encoding="utf8")
+    result = service.update_project(folder.parent, folder.name, download=False)
+    assert result["added_ids"] == ["5", "4"]
+    assert result["restored_excel_ids"] == ["3"]
+    assert result["updated_apartments"] == result["repaired_excel_cells"] == 0
+    book = load_workbook(path)
+    sheet = book.active
+    assert [c.value for c in sheet["A"][1:]] == ["2", "1", "5", "4", "3"]
+    assert [c.value for c in sheet[1]] == [HEADERS[0], "Личная заметка", *HEADERS[1:]]
+    assert (sheet["B2"].value, sheet["B3"].value) == ("two", "one")
+    assert sheet["B2"].number_format == "0.000"
+    assert book["Manual"]["A1"].value == "untouched"
+
+
+def test_profile_preserves_manual_cells_and_counts_only_damage(project):
+    folder, path = project
+    settings = read_settings(folder)
+    settings["update_fields"].update({"Изображения": False, "Этаж": False})
+    write_settings(folder, settings)
+    book = load_workbook(path)
+    sheet = book.active
+    sheet["S2"], sheet["T2"] = "second", "first"
+    sheet["L2"] = "007"
+    sheet["G2"] = "мой адрес"
+    sheet["B2"] = "wrong"
+    sheet["AS1"], sheet["AS2"] = "Личная заметка", "=2+2"
+    sheet["J3"] = 42
+    book.save(path)
+    (folder / "xml/archive/current_old.xml").write_text(feed("12"), encoding="utf8")
+    current = feed("12").replace(">100<", ">200<", 1).replace(
+        "</offer>", "<image>new</image><floor>5</floor><description>new</description></offer>")
+    (folder / "xml/current.xml").write_text(current, encoding="utf8")
+    result = service.update_project(folder.parent, folder.name, download=False)
+    sheet = load_workbook(path).active
+    assert (sheet["S2"].value, sheet["T2"].value) == ("second", "first")
+    assert sheet["L2"].value == "007"
+    assert sheet["G2"].value == "мой адрес"
+    assert sheet["AS2"].value == "=2+2"
+    assert sheet["B2"].value == FIELDS["project_name"]
+    assert sheet["J2"].value == 200 and sheet["O2"].value == "new"
+    assert result["prices_changed"] == 1
+    assert result["updated_apartments"] == 2
+    assert result["updated_cells"] == 6  # two prices, two descriptions, two plans
+    assert result["repaired_excel_cells_by_apartment"] == {"2": 1}
+
+
+def test_image_like_custom_header(project):
+    folder, path = project
+    book = load_workbook(path)
+    book.active["AS1"] = "Изображение вручную"
+    book.active["AS2"] = "manual.png"
+    book.save(path)
+    service.update_project(folder.parent, folder.name, download=False)
+    assert load_workbook(path).active["AS2"].value == "manual.png"
+
+
+@pytest.mark.parametrize("failure", ["partial_excel", "excel_replace", "json_replace", "rollback_copy"])
+def test_failed_settings_transaction(project, monkeypatch, failure):
+    folder, path = project
+    book = load_workbook(path)
+    book.active["AS1"], book.active["AS2"] = "Custom", "manual"
+    book.save(path)
+    original = path.read_bytes()
+    config = folder / "settings.json"
+    previous = config.read_bytes()
+    replace = Path.replace
+    copy = service.shutil.copy2
+
+    def fail_replace(source, target):
+        if target == (path if failure == "excel_replace" else config):
+            raise PermissionError("locked")
+        return replace(source, target)
+
+    def partial_save(self, target):
+        Path(target).write_bytes(b"partial")
+        raise OSError("disk full")
+
+    def fail_direct_restore(source, target, *args, **kwargs):
+        if target == path:
+            path.write_bytes(b"partial")
+            raise OSError("disk full")
+        return copy(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    if failure == "partial_excel":
+        monkeypatch.setattr(Workbook, "save", partial_save)
+    if failure == "rollback_copy":
+        monkeypatch.setattr(service.shutil, "copy2", fail_direct_restore)
+    with pytest.raises(OSError):
+        service.save_project_fields(folder, {"deal_type": "ДКП"})
+    assert config.read_bytes() == previous
+    assert path.read_bytes() == original
+    assert next((folder / "backups").glob("*.xlsx")).read_bytes() == original
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_locked_rollback_reports_recovery_path(project, monkeypatch):
+    folder, path = project
+    original = path.read_bytes()
+    replace = Path.replace
+    installed = False
+
+    def locked(source, target):
+        nonlocal installed
+        if installed:
+            raise PermissionError("locked")
+        if target == path:
+            installed = True
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", locked)
+    with pytest.raises(RuntimeError) as error:
+        service.save_project_fields(folder, {"deal_type": "ДКП"})
+    backup = next((folder / "backups").glob("*.xlsx"))
+    assert str(backup) in str(error.value)
+    assert backup.read_bytes() == original
+    assert load_workbook(path).active["AP2"].value == "ДКП"
+    assert read_settings(folder)["deal_type"] == "ДДУ"
