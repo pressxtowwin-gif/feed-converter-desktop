@@ -13,6 +13,7 @@ core.feed_parser
 
 from __future__ import annotations
 
+import logging
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -186,7 +187,9 @@ def parse_yandex(root: ET.Element) -> tuple[list[dict[str, object]], list[str]]:
             "ID квартиры": offer.attrib.get("internal-id", ""),
             "Название ЖК": text(offer, ns, "building-name"),
             "Корпус": text(offer, ns, "building-section"),
-            "Номер квартиры": text(offer, ns, "apartments"),
+            "Номер квартиры": first_existing_text(
+                offer, ns, ("location/apartment", "apartments", "apartment", "apartment-number", "flat-number")
+            ),
             "Наименование застройщика": first_existing_text(
                 offer, ns, ["sales-agent/organization", "sales-agent/name"]
             ),
@@ -301,7 +304,7 @@ def parse_domclick(root: ET.Element) -> tuple[list[dict[str, object]], list[str]
                     "ID квартиры": child_text(flat, "flat_id"),
                     "Название ЖК": complex_name,
                     "Корпус": building_name,
-                    "Номер квартиры": child_text(flat, "apartment"),
+                    "Номер квартиры": first_existing_text(flat, "", ("apartment", "apartments", "apartment_number", "flat_number")),
                     "Наименование застройщика": developer_name,
                     "Телефон": phone,
                     "Адрес": building_address,
@@ -334,5 +337,8 @@ def parse_universal(xml_bytes: bytes) -> tuple[list[dict[str, object]], list[str
     else:
         raise ValueError(f"Неподдерживаемый формат: {feed_format}")
 
+    for row in rows:
+        if not row.get("Номер квартиры"):
+            logging.getLogger(__name__).warning("Нет номера квартиры для ID %s", row.get("ID квартиры"))
     return rows, columns, feed_format
 

@@ -9,12 +9,10 @@ v0.9.0 Configuration Engine.
 
 from __future__ import annotations
 
-CONFIG_SCHEMA_VERSION = 1
+CONFIG_SCHEMA_VERSION = 2
 CONFIG_ENGINE_VERSION = "0.9.1-configuration-engine-compatible"
 
-DEFAULT_UPDATE_FIELDS: dict[str, bool] = {
-    # Эти правила начнут использоваться в следующих версиях.
-    # Пока Configuration Engine только хранит и нормализует настройки.
+V1_UPDATE_FIELDS = {
     "ID квартиры": True,
     "Отделка": True,
     "Цена": True,
@@ -24,6 +22,8 @@ DEFAULT_UPDATE_FIELDS: dict[str, bool] = {
     "Телефон": True,
     "Изображения": True,
 }
+
+DEFAULT_UPDATE_FIELDS: dict[str, bool] = {**V1_UPDATE_FIELDS, "Описание": False}
 
 DEFAULT_SAFETY: dict[str, object] = {
     # Порог резкого падения количества квартир.

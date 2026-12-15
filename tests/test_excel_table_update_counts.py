@@ -14,7 +14,7 @@ def _feed_rows(count: int = 5) -> list[dict[str, str]]:
             "ID квартиры": str(idx),
             "Номер квартиры": f"{100 + idx}",
             "Цена": str(idx * 1000),
-            "Описание": f"description {idx}",
+            "Отделка": f"finish {idx}",
             "Планировка": f"plan-{idx}",
             "Пользовательское": f"manual {idx}",
         }
@@ -23,17 +23,17 @@ def _feed_rows(count: int = 5) -> list[dict[str, str]]:
 
 
 def _columns() -> list[str]:
-    return ["ID квартиры", "Номер квартиры", "Цена", "Описание", "Планировка", "Пользовательское"]
+    return ["ID квартиры", "Номер квартиры", "Цена", "Отделка", "Планировка", "Пользовательское"]
 
 
 def test_update_counts_restored_feed_controlled_cells(tmp_path: Path) -> None:
-    columns = ["ID квартиры", "Номер квартиры", "Цена", "Описание", "Планировка", "Пользовательское"]
+    columns = ["ID квартиры", "Номер квартиры", "Цена", "Отделка", "Планировка", "Пользовательское"]
     original_rows = [
         {
             "ID квартиры": "1",
             "Номер квартиры": "101",
             "Цена": "1000",
-            "Описание": "old description",
+            "Отделка": "old finish",
             "Планировка": "plan-a",
             "Пользовательское": "manual note",
         },
@@ -41,7 +41,7 @@ def test_update_counts_restored_feed_controlled_cells(tmp_path: Path) -> None:
             "ID квартиры": "2",
             "Номер квартиры": "102",
             "Цена": "2000",
-            "Описание": "description 2",
+            "Отделка": "finish 2",
             "Планировка": "plan-b",
             "Пользовательское": "manual note 2",
         },
@@ -53,8 +53,8 @@ def test_update_counts_restored_feed_controlled_cells(tmp_path: Path) -> None:
     ws = wb.active
     # Existing row 1: clear/change dynamic feed-controlled cells.
     ws["C2"] = None
-    ws["D2"] = "user changed dynamic description"
-    # Existing row 2: clear a manual/static field. It is restored only because it is blank.
+    ws["D2"] = "user changed dynamic finish"
+    # Existing row 2: clear the feed-controlled apartment number.
     ws["B3"] = None
     # Manual custom field must stay untouched and not be counted.
     ws["F3"] = "edited manual note"
@@ -65,7 +65,7 @@ def test_update_counts_restored_feed_controlled_cells(tmp_path: Path) -> None:
             "ID квартиры": "1",
             "Номер квартиры": "101",
             "Цена": "1000",
-            "Описание": "old description",
+            "Отделка": "old finish",
             "Планировка": "plan-a",
             "Пользовательское": "manual note",
         },
@@ -73,7 +73,7 @@ def test_update_counts_restored_feed_controlled_cells(tmp_path: Path) -> None:
             "ID квартиры": "2",
             "Номер квартиры": "102",
             "Цена": "2000",
-            "Описание": "description 2",
+            "Отделка": "finish 2",
             "Планировка": "plan-b",
             "Пользовательское": "manual note 2",
         },
@@ -92,15 +92,15 @@ def test_update_counts_restored_feed_controlled_cells(tmp_path: Path) -> None:
     assert result["excel_rows_after"] == 2
 
     updated = load_workbook(output_path).active
-    assert updated["C2"].value == "1000"
-    assert updated["D2"].value == "old description"
+    assert updated["C2"].value == 1000
+    assert updated["D2"].value == "old finish"
     assert updated["B3"].value == "102"
     assert updated["F3"].value == "edited manual note"
 
 
 def test_update_does_not_count_unchanged_existing_rows(tmp_path: Path) -> None:
-    columns = ["ID квартиры", "Цена", "Описание"]
-    rows = [{"ID квартиры": "1", "Цена": "1000", "Описание": "same"}]
+    columns = ["ID квартиры", "Цена", "Отделка"]
+    rows = [{"ID квартиры": "1", "Цена": "1000", "Отделка": "same"}]
     excel_path = tmp_path / "lots.xlsx"
     output_path = tmp_path / "updated.xlsx"
     create_excel_from_feed_rows(rows, columns, excel_path)
@@ -213,7 +213,7 @@ def test_changed_feed_business_counters_use_previous_feed_state(tmp_path: Path) 
         "ID квартиры": "5",
         "Номер квартиры": "105",
         "Цена": "5000",
-        "Описание": "description 5",
+        "Отделка": "finish 5",
         "Планировка": "plan-5",
         "Пользовательское": "manual 5",
     })
@@ -269,12 +269,12 @@ def test_feed_changes_and_excel_damage_are_accounted_separately(tmp_path: Path) 
     previous_rows = _feed_rows(4)
     current_rows = _feed_rows(4)
     current_rows[1]["Цена"] = "2500"
-    current_rows[2]["Описание"] = "new feed description"
+    current_rows[2]["Отделка"] = "new feed finish"
     current_rows.append({
         "ID квартиры": "5",
         "Номер квартиры": "105",
         "Цена": "5000",
-        "Описание": "description 5",
+        "Отделка": "finish 5",
         "Планировка": "plan-5",
         "Пользовательское": "manual 5",
     })
@@ -303,17 +303,20 @@ def test_feed_changes_and_excel_damage_are_accounted_separately(tmp_path: Path) 
     assert result["deleted_ids"] == ["4"]
     assert result["prices_changed"] == 1
     assert result["price_changes"] == [{"ID квартиры": "2", "old_price": 2000, "new_price": 2500}]
-    assert result["repaired_excel_apartments"] == 3
-    assert result["repaired_excel_cells"] == 3
-    assert result["repaired_excel_apartment_ids"] == ["1", "2", "3"]
-    assert result["repaired_excel_cells_by_apartment"] == {"1": 1, "2": 1, "3": 1}
+    # ID 3 had an intact finish. Its feed edit is an update only.
+    assert result["updated_apartments"] == 3
+    assert result["updated_cells"] == 4
+    assert result["repaired_excel_apartments"] == 2
+    assert result["repaired_excel_cells"] == 2
+    assert result["repaired_excel_apartment_ids"] == ["1", "2"]
+    assert result["repaired_excel_cells_by_apartment"] == {"1": 1, "2": 1}
     assert result["restored_excel_rows"] == 0
     assert result["restored_excel_ids"] == []
 
     updated = load_workbook(output_path).active
     assert updated["C2"].value == 1000
     assert updated["C3"].value == 2500
-    assert updated["D4"].value == "new feed description"
+    assert updated["D4"].value == "new feed finish"
 
 
 def test_no_previous_feed_archive_treats_current_feed_as_baseline(tmp_path: Path) -> None:

@@ -135,13 +135,17 @@ def cmd_create(args: argparse.Namespace) -> None:
     if not source:
         raise SystemExit("Источник XML не указан.")
 
-    excel_name = args.excel or input("Имя Excel-файла [lots.xlsx]: ").strip() or "lots.xlsx"
+    from core.project_fields import CHOICES
+    fields = {"project_declaration_url": args.project_declaration_url or input("Ссылка на проектную декларацию: ")}
+    for key, (label, options) in CHOICES.items():
+        fields[key] = getattr(args, key) or input(f"{label} ({', '.join(options)}): ").strip()
 
     result = create_project(
         PROJECTS_DIR,
         project_name=project_name,
         source=source,
-        excel_name=excel_name,
+        excel_name=args.excel,
+        project_fields=fields,
         project_code=args.code,
     )
 
@@ -529,6 +533,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--source", default="", help="XML-ссылка или путь к XML")
     p.add_argument("--excel", default="", help="Имя Excel-файла")
     p.add_argument("--code", default=None, help="Технический код папки, необязательно")
+    p.add_argument("--project-declaration-url")
+    p.add_argument("--completion-stage")
+    p.add_argument("--heating-type")
+    p.add_argument("--deal-type")
     p.set_defaults(func=cmd_create)
 
     p = sub.add_parser("update", help="Обновить проект")

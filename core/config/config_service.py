@@ -12,9 +12,11 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from .schema import (
+    V1_UPDATE_FIELDS,
     CONFIG_ENGINE_VERSION,
     CONFIG_SCHEMA_VERSION,
     DEFAULT_SAFETY,
@@ -72,9 +74,13 @@ def normalize_project_config(settings: dict[str, Any], project_code: str | None 
 
     # Старые проекты могли не иметь версии схемы.
     try:
-        current_version = int(normalized.get("config_schema_version") or 0)
+        current_version = int((settings or {}).get("config_schema_version") or 0)
     except Exception:
         current_version = 0
+    # Version 1 persisted the full default profile, including description=True.
+    # Only migrate that exact preset. Preserve explicit choices in custom profiles.
+    if current_version < 2 and (settings or {}).get("update_fields") == V1_UPDATE_FIELDS:
+        normalized["update_fields"]["Описание"] = False
     if current_version < CONFIG_SCHEMA_VERSION:
         normalized["config_schema_version"] = CONFIG_SCHEMA_VERSION
 
@@ -144,7 +150,13 @@ def write_project_config(project_dir: str | Path, settings: dict[str, Any]) -> N
     project_dir.mkdir(parents=True, exist_ok=True)
     normalized = normalize_project_config(settings, project_code=project_dir.name)
     path = settings_path(project_dir)
-    path.write_text(json.dumps(normalized, ensure_ascii=False, indent=4), encoding="utf-8")
+    with NamedTemporaryFile(dir=project_dir, delete=False) as handle:
+        temp = Path(handle.name)
+    try:
+        temp.write_text(json.dumps(normalized, ensure_ascii=False, indent=4), encoding="utf-8")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def ensure_project_config(project_dir: str | Path) -> dict[str, Any]:
