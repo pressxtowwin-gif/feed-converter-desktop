@@ -207,7 +207,7 @@ def test_manual_row_and_column_order(project):
 def test_profile_preserves_manual_cells_and_counts_only_damage(project):
     folder, path = project
     settings = read_settings(folder)
-    settings["update_fields"].update({"Изображения": False, "Этаж": False})
+    settings["update_fields"].update({"Изображения": False, "Этаж": False, "Описание": True})
     write_settings(folder, settings)
     book = load_workbook(path)
     sheet = book.active
@@ -308,3 +308,102 @@ def test_locked_rollback_reports_recovery_path(project, monkeypatch):
     assert backup.read_bytes() == original
     assert load_workbook(path).active["AP2"].value == "ДКП"
     assert read_settings(folder)["deal_type"] == "ДДУ"
+
+
+def test_namespaced_location_apartment_creation_and_update(tmp_path):
+    source = Path(__file__).parent / "fixtures" / "realty_location.xml"
+    projects = tmp_path / "projects"
+    created = service.create_project(projects, FIELDS["project_name"], str(source), project_fields=FIELDS)
+    path = Path(created["excel_path"])
+    book = load_workbook(path)
+    sheet = book.active
+    assert [c.value for c in sheet[1]] == HEADERS
+    assert [(row[0].value, row[3].value, row[3].data_type) for row in sheet.iter_rows(min_row=2)] == [
+        ("unit-A", "007", "s"), ("unit-B", "012Б", "s")
+    ]
+    sheet["D2"] = None
+    book.save(path)
+    folder = Path(created["project_dir"])
+    (folder / "xml/archive/current_previous.xml").write_bytes(source.read_bytes())
+    (folder / "xml/current.xml").write_text(source.read_text(encoding="utf8").replace("012Б", "003А"),
+                                           encoding="utf8")
+    result = service.update_project(projects, folder.name, download=False)
+    assert result["updated_cells"] == 2
+    assert result["repaired_excel_cells_by_apartment"] == {"unit-A": 1}
+    assert [cell.value for cell in load_workbook(path).active["D"][1:]] == ["007", "003А"]
+
+
+@pytest.mark.parametrize("tag", ["apartments", "apartment", "apartment-number", "flat-number"])
+def test_direct_number_tags(tag):
+    xml = f'<feed><offer internal-id="42"><{tag}>0003</{tag}></offer></feed>'
+    assert parse_universal(xml.encode())[0][0]["Номер квартиры"] == "0003"
+
+
+def test_legacy_profile_migration(project):
+    import json
+
+    folder, _ = project
+    path = folder / "settings.json"
+    settings = read_settings(folder)
+    assert settings["update_fields"]["Описание"] is False
+    settings["config_schema_version"] = 1
+    settings["update_fields"]["Описание"] = True
+    path.write_text(json.dumps(settings), encoding="utf8")
+    migrated = read_settings(folder)
+    assert migrated["update_fields"]["Описание"] is False
+    assert migrated["config_schema_version"] == 2
+    migrated["update_fields"]["Описание"] = True
+    write_settings(folder, migrated)
+    assert read_settings(folder)["update_fields"]["Описание"] is True
+
+    for profile, expected in [({}, False), ({"Описание": True}, True), ({"Описание": False}, False)]:
+        settings["update_fields"] = profile
+        path.write_text(json.dumps(settings), encoding="utf8")
+        assert read_settings(folder)["update_fields"]["Описание"] is expected
+
+
+def test_preserve_cleared_fields_across_three_updates(tmp_path):
+    def xml(ids, description, price):
+        return feed(ids).replace(">100<", f">{price}<", 1).replace(
+            "</offer>", f"<description>{description}</description><building-section>A</building-section>"
+            "<image>one</image><image>two</image><image>three</image></offer>")
+
+    source = tmp_path / "feed.xml"
+    source.write_text(xml("12345", "original", 100), encoding="utf8")
+    projects = tmp_path / "projects"
+    created = service.create_project(projects, FIELDS["project_name"], str(source), project_fields=FIELDS)
+    folder = Path(created["project_dir"])
+    path = Path(created["excel_path"])
+    settings = read_settings(folder)
+    settings["update_fields"]["Изображения"] = False
+    settings["completion_stage"] = "сдан"
+    write_settings(folder, settings)
+    book = load_workbook(path)
+    sheet = book.active
+    for i in (2, 3, 4):
+        assert sheet[f"O{i}"].value == "original"
+        sheet[f"O{i}"] = None
+    sheet["O5"] = "manual"
+    sheet["C2"] = None
+    sheet["S2"], sheet["T2"], sheet["U2"] = "two", "one", None
+    sheet.delete_rows(6)
+    book.save(path)
+    archive = folder / "xml/archive/current_previous.xml"
+    archive.write_bytes(source.read_bytes())
+    current = folder / "xml/current.xml"
+    current.write_text(xml("123456", "changed", 125), encoding="utf8")
+    for iteration in range(3):
+        result = service.update_project(projects, folder.name, download=False)
+        sheet = load_workbook(path).active
+        assert [cell.value for cell in sheet["O"][1:]] == [None, None, None, "manual", "changed", "changed"]
+        assert sheet["C2"].value is None
+        assert [cell.value for cell in sheet[2][18:21]] == ["two", "one", None]
+        assert sheet["S6"].value == sheet["S7"].value == "one"
+        assert sheet["J2"].value == 125
+        assert all(cell.value == "сдан" for cell in sheet["AR"][1:])
+        assert result["added_ids"] == (["6"] if iteration == 0 else [])
+        assert result["restored_excel_ids"] == (["5"] if iteration == 0 else [])
+        assert result["repaired_excel_cells"] == result["repaired_excel_apartments"] == 0
+        assert result["prices_changed"] == result["updated_apartments"] == result["updated_cells"] == int(iteration == 0)
+        # Mirror the previous-feed archive maintained by download_feed.
+        archive.write_bytes(current.read_bytes())

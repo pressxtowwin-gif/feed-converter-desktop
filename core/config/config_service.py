@@ -16,6 +16,7 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 from .schema import (
+    V1_UPDATE_FIELDS,
     CONFIG_ENGINE_VERSION,
     CONFIG_SCHEMA_VERSION,
     DEFAULT_SAFETY,
@@ -73,9 +74,13 @@ def normalize_project_config(settings: dict[str, Any], project_code: str | None 
 
     # Старые проекты могли не иметь версии схемы.
     try:
-        current_version = int(normalized.get("config_schema_version") or 0)
+        current_version = int((settings or {}).get("config_schema_version") or 0)
     except Exception:
         current_version = 0
+    # Version 1 persisted the full default profile, including description=True.
+    # Only migrate that exact preset. Preserve explicit choices in custom profiles.
+    if current_version < 2 and (settings or {}).get("update_fields") == V1_UPDATE_FIELDS:
+        normalized["update_fields"]["Описание"] = False
     if current_version < CONFIG_SCHEMA_VERSION:
         normalized["config_schema_version"] = CONFIG_SCHEMA_VERSION
 

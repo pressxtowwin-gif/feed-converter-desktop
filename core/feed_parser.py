@@ -187,7 +187,9 @@ def parse_yandex(root: ET.Element) -> tuple[list[dict[str, object]], list[str]]:
             "ID квартиры": offer.attrib.get("internal-id", ""),
             "Название ЖК": text(offer, ns, "building-name"),
             "Корпус": text(offer, ns, "building-section"),
-            "Номер квартиры": first_existing_text(offer, ns, ("apartments", "apartment", "apartment-number", "flat-number")),
+            "Номер квартиры": first_existing_text(
+                offer, ns, ("location/apartment", "apartments", "apartment", "apartment-number", "flat-number")
+            ),
             "Наименование застройщика": first_existing_text(
                 offer, ns, ["sales-agent/organization", "sales-agent/name"]
             ),
